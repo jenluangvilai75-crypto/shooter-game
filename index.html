@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="lo">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/manifest.json">
+<title>ສົງຄາມຈຸດສີ</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#0b1020;color:#fff;font-family:"Noto Sans Lao","Lao Sangam MN",system-ui,sans-serif;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+#menu{position:fixed;inset:0;display:flex;overflow:auto;background:#0b1020;touch-action:pan-y}
+form{margin:auto;width:min(340px,86vw);display:flex;flex-direction:column;gap:10px;padding:12px 0}
+h1{margin:0;text-align:center;font-size:26px}
+input[type=text],button{font:inherit;font-size:17px;padding:10px;border-radius:10px;border:1px solid #3a4468;background:#171f3a;color:#fff}
+button{background:#f72585;border:0;font-weight:700}
+label{font-size:14px}
+small{color:#aab3d0;text-align:center}
+#msg{color:#ffd60a;text-align:center;min-height:1em;font-size:14px}
+</style>
+</head>
+<body>
+<canvas id="three"></canvas>
+<canvas id="c"></canvas>
+<div id="menu"><form id="f">
+<h1>ສົງຄາມຈຸດສີ</h1>
+<input type="text" id="name" maxlength="12" placeholder="ຊື່ຂອງເຈົ້າ" autocomplete="off">
+<input type="text" id="room" maxlength="6" placeholder="ລະຫັດຫ້ອງ (A-Z, 0-9)" autocomplete="off" autocapitalize="characters">
+<label><input type="checkbox" id="bots" checked> ເພີ່ມບອທ໌ເມື່ອຄົນຍັງໜ້ອຍ</label>
+<button>ເຂົ້າຫຼິ້ນ</button>
+<div id="msg"></div>
+<small>ນິ້ວໂປ້ຊ້າຍ: ຍ່າງ · ນິ້ວໂປ້ຂວາ: ເລັງ ແລະ ຍິງ<br>ໝູນໂທລະສັບເປັນແນວນອນ ຈະເຫັນກວ້າງຂຶ້ນ</small>
+</form></div>
+<script type="module">
+import * as THREE from '/three.module.js';
+const $ = id => document.getElementById(id);
+const cv = $('c'), g = cv.getContext('2d');
+let ws, info, state, me, W, H, cam, joined = false;
+const sticks = { L: null, R: null }, keys = {};
+let mouse = null;
+
+const q = new URLSearchParams(location.search);
+$('room').value = q.get('room') || 'LAO';
+try { $('name').value = localStorage.name || ''; } catch {}
+
+const renderer = new THREE.WebGLRenderer({ canvas: $('three'), antialias: true });
+renderer.shadowMap.enabled = true;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#0b1020');
+scene.fog = new THREE.Fog('#0b1020', 1100, 2200);
+const camera = new THREE.PerspectiveCamera(50, 1, 10, 4000);
+const ray = new THREE.Raycaster(), ground = new THREE.Plane(new THREE.Vector3(0, 1, 0), -30);
+scene.add(new THREE.HemisphereLight('#cfe0ff', '#202840', 1.6));
+const sun = new THREE.DirectionalLight('#fff2d8', 2);
+sun.castShadow = true; sun.shadow.mapSize.set(1024, 1024);
+Object.assign(sun.shadow.camera, { left: -700, right: 700, top: 700, bottom: -700, near: 10, far: 2500 });
+scene.add(sun, sun.target);
+
+const mat = color => new THREE.MeshLambertMaterial({ color });
+function mesh(geo, material, x, y, z, parent = scene) {
+  const m = new THREE.Mesh(geo, material);
+  m.position.set(x, y, z); m.castShadow = m.receiveShadow = true;
+  parent.add(m);
+  return m;
+}
+
+let built = false;
+function buildMap() {
+  if (built) return;
+  built = true;
+  const { W: mw, H: mh } = info;
+  mesh(new THREE.BoxGeometry(mw, 10, mh), mat('#27365f'), mw / 2, -5, mh / 2).castShadow = false;
+  const grid = [];
+  for (let x = 0; x <= mw; x += 80) grid.push(x, 1, 0, x, 1, mh);
+  for (let z = 0; z <= mh; z += 80) grid.push(0, 1, z, mw, 1, z);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(grid, 3));
+  scene.add(new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: '#3c4f85' })));
+  const box = (x, z, w, d, h, c) => mesh(new THREE.BoxGeometry(w, h, d), mat(c), x + w / 2, h / 2, z + d / 2);
+  for (const [x, z, w, d] of info.walls) box(x, z, w, d, 70, '#7180bd');
+  box(-20, -20, mw + 40, 20, 50, '#4a5785'); box(-20, mh, mw + 40, 20, 30, '#4a5785');
+  box(-20, 0, 20, mh, 50, '#4a5785'); box(mw, 0, 20, mh, 50, '#4a5785');
+}
+
+// ຕົວລະຄອນ: ຂາ, ຕົວ, ຫົວ, ປືນ (ຫັນໄປທາງ +x)
+const soldiers = new Map(), bullets = [];
+const skin = mat('#f1c27d'), dark = mat('#2b2f3f'), ringMat = new THREE.MeshBasicMaterial({ color: '#ffffff' });
+function makeSoldier(color) {
+  const root = new THREE.Group(), body = mat(color);
+  const legs = [-9, 9].map(z => {
+    const hip = new THREE.Group(); hip.position.set(0, 20, z); root.add(hip);
+    mesh(new THREE.BoxGeometry(11, 20, 11), dark, 0, -10, 0, hip);
+    return hip;
+  });
+  mesh(new THREE.BoxGeometry(22, 28, 32), body, 0, 34, 0, root);
+  mesh(new THREE.SphereGeometry(14, 16, 12), skin, 0, 61, 0, root);
+  mesh(new THREE.SphereGeometry(15.5, 16, 8, 0, Math.PI * 2, 0, Math.PI / 2), body, 0, 63, 0, root);
+  mesh(new THREE.BoxGeometry(36, 8, 8), dark, 24, 36, 13, root);
+  mesh(new THREE.BoxGeometry(22, 8, 8), body, 10, 38, 17, root);
+  const ring = mesh(new THREE.TorusGeometry(28, 2.5, 8, 32), ringMat, 0, 3, 0, root);
+  ring.rotation.x = Math.PI / 2; ring.castShadow = false;
+  scene.add(root);
+  return { root, legs, ring, color, walk: 0 };
+}
+
+const bulletGeo = new THREE.SphereGeometry(6, 8, 6), bulletMat = new THREE.MeshBasicMaterial({ color: '#fff3b0' });
+function syncScene() {
+  const seen = new Set();
+  for (const [id, , color, x, z, hp, , , ax, az] of state.p) {
+    seen.add(id);
+    let s = soldiers.get(id);
+    if (!s) { s = makeSoldier(color); s.root.position.set(x, 0, z); soldiers.set(id, s); }
+    const dx = x - s.root.position.x, dz = z - s.root.position.z, moving = Math.hypot(dx, dz);
+    if (moving > 200) s.root.position.set(x, 0, z); // ເກີດໃໝ່
+    else { s.root.position.x += dx * 0.4; s.root.position.z += dz * 0.4; }
+    s.root.rotation.y = Math.atan2(-az, ax);
+    s.walk = moving > 2 ? s.walk + 0.25 : 0;
+    s.legs[0].rotation.z = Math.sin(s.walk) * 0.7; s.legs[1].rotation.z = -s.legs[0].rotation.z;
+    s.ring.visible = id === info.id;
+    s.root.visible = hp > 0;
+  }
+  for (const [id, s] of soldiers) if (!seen.has(id)) { scene.remove(s.root); soldiers.delete(id); }
+  while (bullets.length < state.b.length) bullets.push(mesh(bulletGeo, bulletMat, 0, 36, 0));
+  bullets.forEach((b, i) => {
+    b.visible = i < state.b.length;
+    if (b.visible) b.position.set(state.b[i][0], 36, state.b[i][1]);
+  });
+}
+
+function resize() {
+  const d = Math.min(2, devicePixelRatio || 1);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * d; cv.height = H * d;
+  g.setTransform(d, 0, 0, d, 0, 0);
+  renderer.setPixelRatio(d); renderer.setSize(W, H, false);
+  camera.aspect = W / H; camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+$('f').onsubmit = e => {
+  e.preventDefault();
+  document.activeElement.blur();
+  try { localStorage.name = $('name').value; } catch {}
+  // ເຕັມຈໍ: Android ໄດ້, iPhone ໃຫ້ໃຊ້ "Add to Home Screen"
+  const el = document.documentElement;
+  try { el.requestFullscreen?.()?.then(() => screen.orientation?.lock?.('landscape').catch(() => {})).catch(() => {}); } catch {}
+  connect();
+};
+
+function connect() {
+  if (ws) { ws.onclose = null; ws.close(); }
+  $('msg').textContent = 'ກຳລັງເຊື່ອມຕໍ່...';
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  ws.onopen = () => ws.send(JSON.stringify({ t: 'join', name: $('name').value, room: $('room').value, bots: $('bots').checked }));
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.t === 'hi') { info = m; joined = true; state = null; cam = null; $('menu').style.display = 'none'; }
+    else if (m.t === 'full') leave('ຫ້ອງນີ້ເຕັມແລ້ວ (6/6). ລອງລະຫັດອື່ນ.');
+    else state = m;
+  };
+  ws.onclose = () => leave('ການເຊື່ອມຕໍ່ຂາດ. ກົດເຂົ້າຫຼິ້ນອີກຄັ້ງ.');
+}
+
+function leave(text) {
+  if (ws) ws.onclose = null;
+  joined = false; state = null; sticks.L = sticks.R = null;
+  $('menu').style.display = 'flex';
+  $('msg').textContent = text;
+}
+
+// ຄັນໂຍກແບບລອຍ: ເກີດຢູ່ບ່ອນທີ່ນິ້ວແຕະ
+cv.addEventListener('pointerdown', e => {
+  if (e.pointerType === 'mouse') { mouse = { x: e.clientX, y: e.clientY, down: true }; return; }
+  const side = e.clientX < W / 2 ? 'L' : 'R';
+  if (!sticks[side]) sticks[side] = { id: e.pointerId, ox: e.clientX, oy: e.clientY, x: 0, y: 0 };
+  try { cv.setPointerCapture(e.pointerId); } catch {}
+});
+cv.addEventListener('pointermove', e => {
+  if (e.pointerType === 'mouse') { mouse = { x: e.clientX, y: e.clientY, down: !!mouse?.down }; return; }
+  for (const s of Object.values(sticks)) if (s && s.id === e.pointerId) {
+    let dx = (e.clientX - s.ox) / 50, dy = (e.clientY - s.oy) / 50;
+    const l = Math.hypot(dx, dy);
+    if (l > 1) { dx /= l; dy /= l; }
+    s.x = dx; s.y = dy;
+  }
+});
+const up = e => {
+  if (e.pointerType === 'mouse' && mouse) mouse.down = false;
+  for (const k of ['L', 'R']) if (sticks[k]?.id === e.pointerId) sticks[k] = null;
+};
+addEventListener('pointerup', up);
+addEventListener('pointercancel', up);
+addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('keydown', e => keys[e.code] = true);
+addEventListener('keyup', e => keys[e.code] = false);
+addEventListener('blur', () => { sticks.L = sticks.R = null; for (const k in keys) keys[k] = false; });
+
+setInterval(() => {
+  if (!joined || ws.readyState !== 1) return;
+  const L = sticks.L, R = sticks.R;
+  let mx = L?.x || 0, my = L?.y || 0, ax = 0, ay = 0, fire = false;
+  if (keys.KeyA) mx = -1; if (keys.KeyD) mx = 1;
+  if (keys.KeyW) my = -1; if (keys.KeyS) my = 1;
+  if (R) { ax = R.x; ay = R.y; fire = Math.hypot(ax, ay) > 0.3; }
+  else if (mouse && me && cam) {
+    ray.setFromCamera(new THREE.Vector2(mouse.x / W * 2 - 1, 1 - mouse.y / H * 2), camera);
+    const hit = ray.ray.intersectPlane(ground, new THREE.Vector3());
+    const dx = hit ? hit.x - me[3] : 0, dy = hit ? hit.z - me[4] : 0;
+    const l = Math.hypot(dx, dy) || 1;
+    ax = dx / l; ay = dy / l; fire = mouse.down;
+  }
+  if (!R && !fire && (mx || my) && !mouse) { ax = mx; ay = my; }
+  ws.send(JSON.stringify({ t: 'in', mx, my, ax, ay, fire }));
+}, 33);
+
+const circle = (x, y, r, fill) => { g.beginPath(); g.arc(x, y, r, 0, 7); g.fillStyle = fill; g.fill(); };
+const text = (s, x, y, size, color = '#fff', align = 'center') => {
+  g.font = '700 ' + size + 'px "Noto Sans Lao","Lao Sangam MN",system-ui,sans-serif';
+  g.textAlign = align; g.fillStyle = color; g.fillText(s, x, y);
+};
+
+function draw() {
+  requestAnimationFrame(draw);
+  g.clearRect(0, 0, W, H);
+  if (!joined || !state) return;
+  me = state.p.find(p => p[0] === info.id);
+  if (!me) return;
+  buildMap(); syncScene();
+  if (!cam) cam = { x: me[3], y: me[4] };
+  cam.x += (me[3] - cam.x) * 0.15; cam.y += (me[4] - cam.y) * 0.15;
+  const far = Math.max(1, 1.5 / camera.aspect); // ຈໍແນວຕັ້ງ: ຍ້າຍກ້ອງອອກໄກຂຶ້ນ
+  camera.position.set(cam.x, 560 * far, cam.y + 420 * far);
+  camera.lookAt(cam.x, 0, cam.y);
+  scene.fog.near = 800 * far; scene.fog.far = 1900 * far;
+  sun.position.set(cam.x - 300, 700, cam.y + 200); sun.target.position.set(cam.x, 0, cam.y);
+  renderer.render(scene, camera);
+
+  const v = new THREE.Vector3();
+  for (const [id, name, color, , , hp, , , , , safe] of state.p) {
+    const s = soldiers.get(id);
+    if (hp <= 0 || !s) continue;
+    v.set(s.root.position.x, 90, s.root.position.z).project(camera);
+    const x = (v.x + 1) / 2 * W, y = (1 - v.y) / 2 * H;
+    g.fillStyle = '#000a'; g.fillRect(x - 20, y, 40, 5);
+    g.fillStyle = hp > 40 ? '#80ed99' : '#ff4d4d'; g.fillRect(x - 20, y, hp * 0.4, 5);
+    text(name + (safe ? ' 🛡' : ''), x, y - 5, 13, color);
+  }
+
+  [...state.p].sort((a, b) => b[6] - a[6]).forEach((p, i) =>
+    text((p[0] === info.id ? '▶ ' : '') + p[1] + '  ' + p[6] + '/' + info.goal, 46, 26 + i * 18, 13, p[2], 'left'));
+  text('ຫ້ອງ ' + info.room, W - 14, 26, 13, '#aab3d0', 'right');
+  if (me[5] <= 0 && !state.win) text('ຖືກຍິງ! ກຳລັງເກີດໃໝ່...', W / 2, H / 2, 22);
+  if (state.win) {
+    g.fillStyle = '#000b'; g.fillRect(0, H / 2 - 50, W, 100);
+    text(state.win + ' ຊະນະ!', W / 2, H / 2, 30, '#ffd60a');
+    text('ຮອບໃໝ່ກຳລັງຈະເລີ່ມ', W / 2, H / 2 + 30, 15);
+  }
+  for (const s of Object.values(sticks)) if (s) {
+    circle(s.ox, s.oy, 55, '#ffffff22');
+    circle(s.ox + s.x * 50, s.oy + s.y * 50, 24, '#ffffff77');
+  }
+}
+draw();
+</script>
+</body>
+</html>
