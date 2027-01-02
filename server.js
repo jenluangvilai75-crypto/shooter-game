@@ -14,6 +14,7 @@ const COLORS = ['#4cc9f0','#f72585','#ffd60a','#80ed99','#ff8800','#b388ff','#ff
 
 const server = http.createServer((req, res) => {
   const files = { '/': ['index.html', 'text/html'], '/manifest.json': ['manifest.json', 'application/manifest+json'] };
+    files['/party'] = ['party.html', 'text/html'];
   for (const n of ['three.module.js', 'three.core.js'])
     files['/' + n] = ['../node_modules/three/build/' + n, 'text/javascript'];
   const f = files[req.url.split('?')[0]];
