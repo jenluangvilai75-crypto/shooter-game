@@ -4,13 +4,13 @@ const path = require('path');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
-const W = 1600, H = 1000, R = 22, MAX = 6, GOAL = 10;
+const W = 1600, H = 1000, R = 22, MAX = 10, GOAL = 10;
 const WALLS = [
   [350, 220, 200, 50], [1050, 220, 200, 50], [350, 730, 200, 50], [1050, 730, 200, 50],
   [775, 380, 50, 240], [180, 440, 50, 120], [1370, 440, 50, 120]
 ];
-const SPAWNS = [[90, 90], [1510, 910], [1510, 90], [90, 910], [800, 110], [800, 890]];
-const COLORS = ['#4cc9f0', '#f72585', '#ffd60a', '#80ed99', '#ff8800', '#b388ff'];
+const SPAWNS = [[90, 90], [1510, 910], [1510, 90], [90, 910], [800, 110], [800, 890], [90, 500], [1510, 500], [620, 500], [980, 500]];
+const COLORS = ['#4cc9f0','#f72585','#ffd60a','#80ed99','#ff8800','#b388ff','#ff4d4d','#2ec4b6','#f1f5f9','#a3e635'];
 
 const server = http.createServer((req, res) => {
   const files = { '/': ['index.html', 'text/html'], '/manifest.json': ['manifest.json', 'application/manifest+json'] };
@@ -36,7 +36,7 @@ function spawn(room, p) {
   const others = [...room.players.values()].filter(o => o !== p && o.hp > 0);
   const score = ([x, y]) => Math.min(9999, ...others.map(o => Math.hypot(o.x - x, o.y - y)));
   const [x, y] = [...SPAWNS].sort((a, b) => score(b) - score(a))[0];
-  Object.assign(p, { x, y, hp: 100, dead: 0, cool: 0, safe: 1.5 });
+  Object.assign(p, { x, y, hp: 100, cool: 0, safe: 1.5 });
 }
 
 function addPlayer(room, name, bot) {
@@ -44,7 +44,7 @@ function addPlayer(room, name, bot) {
   const p = { id: nextId++, name, bot, color: COLORS.find(c => !used.has(c)), k: 0, d: 0,
     mx: 0, my: 0, ax: 1, ay: 0, fire: false, x: 0, y: 0, hp: 0 };
   room.players.set(p.id, p);
-  spawn(room, p);
+  if (room.phase === 'wait') spawn(room, p); // ເຂົ້າກາງຮອບ: ລໍຖ້າຮອບໜ້າ
   return p;
 }
 
@@ -53,7 +53,7 @@ function balanceBots(room) {
   const all = [...room.players.values()];
   const humans = all.filter(p => !p.bot).length;
   const bots = all.filter(p => p.bot);
-  const want = room.bots && humans ? Math.max(0, 4 - humans) : 0;
+  const want = room.bots && humans === 1 ? 3 : 0;
   while (bots.length > want) room.players.delete(bots.pop().id);
   for (let i = bots.length; i < want; i++) addPlayer(room, 'Bot ' + (i + 1), true);
 }
@@ -78,25 +78,47 @@ function think(room, b) {
   b.mx = Math.cos(m) * 0.7; b.my = Math.sin(m) * 0.7;
 }
 
+const ROUNDS = 10, ROUND_TIME = 60;
+
+function startRound(room) {
+  room.phase = 'play'; room.round++; room.time = ROUND_TIME; room.shots = []; room.msg = '';
+  for (const p of room.players.values()) p.hp = 0;
+  for (const p of room.players.values()) spawn(room, p);
+}
+function startMatch(room) {
+  room.round = 0;
+  for (const p of room.players.values()) p.k = p.d = 0;
+  startRound(room);
+}
+function toLobby(room) {
+  room.phase = 'wait'; room.round = 0; room.shots = []; room.msg = '';
+  for (const p of room.players.values()) { p.k = p.d = 0; if (p.hp <= 0) spawn(room, p); }
+}
+function endRound(room) {
+  const alive = [...room.players.values()].filter(p => p.hp > 0);
+  const winner = alive.length === 1 ? alive[0] : null;
+  if (winner) winner.k += 3;
+  room.msg = winner ? winner.name + ' ຊະນະຮອບນີ້! +3' : 'ສະເໝີ';
+  room.phase = room.round >= ROUNDS ? 'end' : 'break';
+  room.time = room.phase === 'end' ? 15 : 4;
+}
+
 function step(room, dt) {
-  if (room.over > 0) {
-    room.over -= dt;
-    if (room.over <= 0) {
-      room.winner = null; room.shots = [];
-      for (const p of room.players.values()) { p.k = p.d = 0; p.hp = 0; }
-      for (const p of room.players.values()) spawn(room, p);
-    }
+  if (room.phase === 'break' || room.phase === 'end') {
+    room.time -= dt;
+    if (room.time <= 0) room.phase === 'end' ? toLobby(room) : startRound(room);
     return;
   }
+  const play = room.phase === 'play';
   for (const p of room.players.values()) {
-    if (p.hp <= 0) { p.dead -= dt; if (p.dead <= 0) spawn(room, p); continue; }
+    if (p.hp <= 0) continue;
     if (p.bot) think(room, p);
     p.safe -= dt; p.cool -= dt;
     const nx = Math.max(R, Math.min(W - R, p.x + p.mx * 280 * dt));
     if (!hitWall(nx, p.y, R)) p.x = nx;
     const ny = Math.max(R, Math.min(H - R, p.y + p.my * 280 * dt));
     if (!hitWall(p.x, ny, R)) p.y = ny;
-    if (p.fire && p.cool <= 0) {
+    if (play && p.fire && p.cool <= 0) {
       p.cool = p.bot ? 0.45 : 0.25; p.safe = 0;
       room.shots.push({ x: p.x, y: p.y, vx: p.ax * 800, vy: p.ay * 800, owner: p.id, life: 0.9 });
     }
@@ -111,15 +133,18 @@ function step(room, dt) {
         if (p.safe > 0) return false;
         p.hp -= 20;
         if (p.hp <= 0) {
-          p.hp = 0; p.dead = 2.5; p.d++;
+          p.hp = 0; p.d++;
           const killer = room.players.get(s.owner);
-          if (killer && ++killer.k >= GOAL && !room.winner) { room.winner = killer.name; room.over = 6; }
+          if (killer) killer.k++;
         }
         return false;
       }
     }
     return s.life > 0;
   });
+  if (!play) return;
+  room.time -= dt;
+  if (room.time <= 0 || [...room.players.values()].filter(p => p.hp > 0).length <= 1) endRound(room);
 }
 
 const wss = new WebSocketServer({ server, maxPayload: 512 });
@@ -142,14 +167,18 @@ wss.on('connection', ws => {
     if (m.t === 'join' && !me) {
       const code = String(m.room || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6) || 'LAO';
       room = rooms.get(code);
-      if (!room) rooms.set(code, room = { code, players: new Map(), clients: new Set(), shots: [], over: 0, winner: null, bots: m.bots === true });
+      if (!room) rooms.set(code, room = { code, players: new Map(), clients: new Set(), shots: [], phase: 'wait', round: 0, time: 0, msg: '', bots: m.bots === true });
       if (room.clients.size >= MAX) { ws.send(JSON.stringify({ t: 'full' })); return ws.close(); }
       // ເອົາບອທ໌ອອກກ່ອນ ເພື່ອໃຫ້ມີບ່ອນຫວ່າງ
       for (const p of room.players.values()) if (p.bot) room.players.delete(p.id);
       me = addPlayer(room, String(m.name || '').trim().slice(0, 12) || 'Player', false);
       room.clients.add(ws);
+      const hadBots = room.bots && room.clients.size === 2;
       balanceBots(room);
+      if (hadBots) toLobby(room); // ໝູ່ເຂົ້າມາ: ຕັດບອທ໌ ແລະ ເລີ່ມໃໝ່
       ws.send(JSON.stringify({ t: 'hi', id: me.id, room: code, W, H, walls: WALLS, goal: GOAL }));
+    } else if (m.t === 'start' && me) {
+      if (room.phase === 'wait' && room.clients.values().next().value === ws && room.players.size > 1) startMatch(room);
     } else if (m.t === 'in' && me) {
       [me.mx, me.my] = unit(m.mx, m.my);
       me.fire = m.fire === true;
@@ -162,7 +191,10 @@ wss.on('connection', ws => {
     room.players.delete(me.id);
     room.clients.delete(ws);
     if (!room.clients.size) rooms.delete(room.code);
-    else balanceBots(room);
+    else {
+      balanceBots(room);
+      if (room.players.size < 2) toLobby(room);
+    }
   });
 });
 
@@ -174,7 +206,8 @@ setInterval(() => {
     step(room, dt);
     if (tick % 2) continue;
     const msg = JSON.stringify({
-      t: 's', win: room.winner,
+      t: 's', phase: room.phase, round: room.round, time: Math.ceil(room.time), msg: room.msg,
+      host: [...room.players.values()].find(p => !p.bot)?.id,
       p: [...room.players.values()].map(p => [p.id, p.name, p.color, Math.round(p.x), Math.round(p.y), p.hp, p.k, p.d, +p.ax.toFixed(2), +p.ay.toFixed(2), p.safe > 0 ? 1 : 0]),
       b: room.shots.map(s => [Math.round(s.x), Math.round(s.y)])
     });
